@@ -371,7 +371,8 @@ pub fn start_check() -> Line {
                 .map(|p| p.nick.clone())
                 .collect::<Vec<_>>()
         });
-        let nick = if r.op_nick.is_empty() { "Teacher".to_string() } else { r.op_nick.clone() };
+        // The same name op_nick() gives: on a net that is ZERO even before anybody set it.
+        let nick = if !r.op_nick.is_empty() { r.op_nick.clone() } else if team() { "ZERO".to_string() } else { "Teacher".to_string() };
         match again {
             Some(left) if !left.is_empty() => {
                 let text = format!("COMMS CHECK again. Not answered yet: {}", left.join(", "));

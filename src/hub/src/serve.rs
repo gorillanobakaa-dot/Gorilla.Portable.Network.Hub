@@ -2367,7 +2367,11 @@ fn serve_net(
                 } else if operator {
                     match crate::chat::from_adult(k, &words, crate::chat::Kind::Text, false) {
                         Some(m) => {
-                            note_line(root, "messages.txt", &format!("teacher -> {}: {}", m.label, m.text));
+                            // On a net the operator is named (ZERO), and a member ZERO wrote to first
+                            // has no label yet: its name on the room is the one to write down.
+                            let from = if crate::room::team() { crate::room::op_nick() } else { "teacher".to_string() };
+                            let to = if m.label.is_empty() { crate::room::nick_of(k).unwrap_or_else(|| k.to_string()) } else { m.label.clone() };
+                            note_line(root, "messages.txt", &format!("{from} -> {to}: {}", m.text));
                             "sent"
                         }
                         None => "empty",
@@ -2744,6 +2748,8 @@ mod block_tests {
         assert!(again.contains("replay"), "{again}");
         let log = fs::read_to_string(crate::page::handed_in_dir(&root).join("messages.txt")).unwrap_or_default();
         assert!(log.contains("alpha (agent): alpha up") && log.contains("bravo (agent)"), "{log}");
+        assert!(log.contains("ZERO -> alpha: take PR 1029"), "ZERO's private line names both ends: {log}");
+        assert!(member_req(port, "GET", "/net/lines?after=0&max=50", "", "alpha", &key, "a6").contains("ZERO: [CHECK]"), "the check is ZERO's, never Teacher's");
         crate::members::set_key(None);
         crate::members::set_limits("");
         crate::room::set_team(false);

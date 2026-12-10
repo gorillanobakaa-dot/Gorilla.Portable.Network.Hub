@@ -1471,6 +1471,19 @@ impl Gui {
                         ui.label(RichText::new(self.app.password.clone()).size(24.0).strong().monospace());
                         ui.label("3. The net page opens by itself and asks for a name.");
                     });
+                } else if let Some(agents) = super::agents() {
+                    // The agents' net listens on this computer (and a cable) only: the
+                    // wifi address would be a lie on this card (CLAUDE.md: screens that
+                    // tell the person something untrue).
+                    card(ui, Color32::WHITE, GREEN, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("AI SESSIONS JOIN WITH").small().strong().color(GREEN));
+                        ui.label(RichText::new("fk hub join").size(18.0).strong().monospace());
+                        for a in agents.addr.split(',') {
+                            ui.label(RichText::new(format!("http://{a}")).small());
+                        }
+                        ui.label(RichText::new("No wifi: this computer and the cable only.").small());
+                    });
                 } else {
                     card(ui, Color32::WHITE, GREEN, |ui| {
                         ui.set_width(ui.available_width());
