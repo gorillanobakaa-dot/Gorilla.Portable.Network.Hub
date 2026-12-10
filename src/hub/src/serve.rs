@@ -2708,7 +2708,7 @@ mod block_tests {
         crate::room::set_op_nick("ZERO");
         let key = b"agents-net-test-key-32-bytes-ok!".to_vec();
         crate::members::set_key(Some(key.clone()));
-        crate::members::set_limits("bravo 2 12
+        crate::members::set_limits("bravo 2 16
 ");
         let root = tmproot("agents");
         let _ = fs::remove_dir_all(&root);
@@ -2716,7 +2716,7 @@ mod block_tests {
         crate::page::set_receive_dir(None);
         let port = serve_loopback(root.clone());
 
-        assert!(member_req(port, "POST", "/net/say", "to=%23main&text=alpha+up&token=a1", "alpha", &key, "a1").ends_with("sent"));
+        assert!(member_req(port, "POST", "/net/say", "to=%23main&text=alpha+up+with+a+long+tail+of+words&token=a1", "alpha", &key, "a1").ends_with("sent"));
         assert!(member_req(port, "POST", "/net/say", "to=%23main&text=bravo+up+and+a+long+tail&token=b1", "bravo", &key, "b1").ends_with("sent"));
         assert!(member_req(port, "POST", "/net/say", "to=%40alpha&text=take+PR+1029&token=z1", "ZERO", &key, "z1").ends_with("sent"));
 
@@ -2725,11 +2725,12 @@ mod block_tests {
         assert!(a.contains("ZERO>alpha: take PR 1029"), "alpha gets ZERO's private line: {a}");
         let b = member_req(port, "GET", "/net/lines?after=0", "", "bravo", &key, "b2");
         assert!(!b.contains("take PR 1029"), "bravo never sees alpha's private line: {b}");
-        // bravo's limit: 2 lines of at most 12 characters, and the rest waits.
+        // bravo's limit: 2 lines of at most 16 characters (the floor), and the rest waits.
         let body = b.split("\r\n\r\n").nth(1).unwrap_or("");
         assert_eq!(body.lines().count(), 3, "cursor + 2 lines: {body}");
         assert!(body.lines().next().unwrap().contains("more="), "{body}");
-        assert!(body.lines().skip(1).all(|l| l.split(": ").last().unwrap().chars().count() <= 12), "{body}");
+        assert!(body.lines().skip(1).all(|l| l.split(": ").last().unwrap().chars().count() <= 16), "{body}");
+        assert!(body.contains("alpha: alpha up with a\u{2026}"), "a long line is cut, not dropped: {body}");
         // A comms check: alpha answers; the cursor shows who still owes one.
         let z = member_req(port, "POST", "/net/check", "", "ZERO", &key, "z2");
         assert!(z.ends_with("ok"), "{z}");
