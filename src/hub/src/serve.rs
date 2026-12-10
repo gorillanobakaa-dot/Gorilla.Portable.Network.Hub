@@ -2716,8 +2716,8 @@ mod block_tests {
         crate::page::set_receive_dir(None);
         let port = serve_loopback(root.clone());
 
-        assert!(member_req(port, "POST", "/net/say", "to=%23main&text=alpha+up&token=a1", "alpha", &key, "a1").ends_with("ok"));
-        assert!(member_req(port, "POST", "/net/say", "to=%23main&text=bravo+up+and+a+long+tail&token=b1", "bravo", &key, "b1").ends_with("ok"));
+        assert!(member_req(port, "POST", "/net/say", "to=%23main&text=alpha+up&token=a1", "alpha", &key, "a1").ends_with("sent"));
+        assert!(member_req(port, "POST", "/net/say", "to=%23main&text=bravo+up+and+a+long+tail&token=b1", "bravo", &key, "b1").ends_with("sent"));
         assert!(member_req(port, "POST", "/net/say", "to=%40alpha&text=take+PR+1029&token=z1", "ZERO", &key, "z1").ends_with("sent"));
 
         let a = member_req(port, "GET", "/net/lines?after=0", "", "alpha", &key, "a2");
