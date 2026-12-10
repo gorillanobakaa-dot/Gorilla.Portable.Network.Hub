@@ -64,7 +64,8 @@ pub fn run() -> bool {
         options,
         Box::new(|cc| {
             style(&cc.egui_ctx);
-            let app = App::new();
+            let mut app = App::new();
+            app.start_agents();
             // Looked at straight away, in the background, so the first
             // screen can say whether this computer is ready.
             app.refresh_services();

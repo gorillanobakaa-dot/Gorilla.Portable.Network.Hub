@@ -44,6 +44,26 @@ use std::time::{Duration, Instant};
 /// 8080 unless the bench overrides it. The pty test harness has to run a
 /// second copy on a machine where a real one may already be serving, and
 /// killing the teacher's live instance to free the port is not a test.
+/// The agents' net (`hub agents`): no radio, loopback (and a cable, if
+/// named) only, ZERO operating, the window opened straight onto #main.
+/// Set before the window opens; None for every ordinary start.
+#[derive(Clone)]
+pub struct Agents {
+    pub addr: String,
+    pub files: PathBuf,
+    pub received: PathBuf,
+}
+
+static AGENTS: std::sync::Mutex<Option<Agents>> = std::sync::Mutex::new(None);
+
+pub fn set_agents(a: Agents) {
+    *AGENTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(a);
+}
+
+fn agents() -> Option<Agents> {
+    AGENTS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 fn port() -> u16 {
     std::env::var("HUB_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(8080)
 }
@@ -77,6 +97,7 @@ pub fn run() {
         return;
     };
     let mut app = App::new();
+    app.start_agents();
     // Looked at straight away, in the background, so the first screen can say
     // whether this computer is ready without making anyone wait for it.
     app.refresh_services();
@@ -3468,6 +3489,38 @@ impl App {
         self.after_net_start();
     }
 
+    /// THE AGENTS' NET, with no setup: a double-click on the shortcut that
+    /// says `hub agents` lands here. No wifi is made or picked, nothing is
+    /// paired; the room opens on loopback with ZERO as operator and the window
+    /// shows #main, the private chats and who is on, as the AI sessions talk.
+    /// The owner, 2026-12-10: people use the window, agents use `fk hub`,
+    /// same channel, same log.
+    pub(crate) fn start_agents(&mut self) {
+        let Some(a) = agents() else { return };
+        let _ = std::fs::create_dir_all(&a.files);
+        let _ = std::fs::create_dir_all(&a.received);
+        self.cable = false;
+        self.quick = false;
+        self.net = true;
+        self.net_folder = true;
+        self.chosen = None;
+        self.ssid.clear();
+        self.op_name = "ZERO".to_string();
+        if self.briefing.trim().is_empty() {
+            self.briefing = "Agents' net. #main: short lines. Answer a comms check.".to_string();
+        }
+        self.receive_dir = a.received.clone();
+        crate::page::set_receive_dir(Some(a.received));
+        self.folder = a.files.to_string_lossy().into_owned();
+        self.open_tick(true);
+        if !matches!(self.screen, Screen::Tick { .. }) {
+            return; // a note is showing instead
+        }
+        self.apply_ticks();
+        self.begin_sending();
+        self.after_net_start();
+    }
+
     /// Once a net is up: the operator's name and the briefing go into the
     /// room, so the first person to join reads them. Only when the start
     /// succeeded (the screen moved on to the lesson); a failure left a note.
@@ -4255,7 +4308,8 @@ impl App {
         // be opened from the first minute.
         let _ = std::fs::create_dir_all(&self.receive_dir);
         crate::page::set_receive_dir(Some(self.receive_dir.clone()));
-        let addr = format!("0.0.0.0:{}", port());
+        // The agents' net binds loopback (and the cable) only: never the wifi.
+        let addr = agents().map(|a| a.addr).unwrap_or_else(|| format!("0.0.0.0:{}", port()));
         if let Err(e) = serve::start(&folder, &addr, self.helpers) {
             if let Some(h) = self.hotspot.take() {
                 h.down();

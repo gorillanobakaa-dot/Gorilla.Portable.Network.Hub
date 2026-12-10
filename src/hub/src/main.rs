@@ -44,6 +44,7 @@ mod crypto;
 mod adult;
 mod i18n;
 mod room;
+mod members;
 mod json;
 
 const USAGE: &str = "\
@@ -53,6 +54,8 @@ Gorilla Portable Network Hub
 
   hub serve <folder>        hand out the files in a folder
   hub cable <folder>        hand a folder down a cable to one other computer
+  hub agents                the AI sessions' net on this computer: no wifi, ZERO
+                            operating, the window shows #main (--help for more)
   hub cable-get             find the computer on the other end and take it all
   hub get   <url>           download a file, resuming if interrupted
   hub sums  <file>          fingerprint each piece, using every core
@@ -176,6 +179,7 @@ fn main() {
 
     match args[1].as_str() {
         "serve" => serve::run(rest),
+        "agents" | "local-net" => agents(rest),
         "cable" | "cable-send" => cable_send(rest),
         "cable-get" | "cable-receive" => cable_get(rest),
         "fix-firewall" => tune::fix_firewall(),
@@ -817,4 +821,66 @@ mod doctor_tests {
             assert!(all.contains("switch the hotspot on first"), "{all}");
         }
     }
+}
+
+const AGENTS_USAGE: &str = "hub agents: the net the AI sessions on this computer coordinate on
+
+  No wifi is made or joined and nothing is paired. The net listens on this
+  computer only (127.0.0.1), and on a cable when one is named. ZERO is the
+  operator. Programs join as members by name, each request signed with the
+  key in members.key; people watch and talk in the window.
+
+  hub agents [--port 8099] [--cable 10.77.0.1] [--no-window]
+
+  --port <n>       the port (default 8099, apart from a lesson's 8080)
+  --cable <ip>     also listen on this cable address, for a second laptop
+  --no-window      no window: for a computer with no screen, or over ssh
+  --dir <folder>   where the key, the address file and messages.txt go
+                   (default: PortableNetworkHub in the user's data folder)
+
+  Written there: members.key (keep it private), agents-net.addr (where the
+  net listens, for the programs), members.limits (optional: NAME LINES CHARS),
+  received/messages.txt (every line of #main and the private chats).";
+
+/// The AI sessions' net (members.rs, room.rs). The owner, 2026-12-10: the
+/// sessions coordinate on this net instead of pushing whole messages into
+/// each other, and a person can double-click and watch them.
+fn agents(args: Vec<String>) {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{AGENTS_USAGE}");
+        return;
+    }
+    let port: u16 = flag(&args, "--port").and_then(|v| v.parse().ok()).unwrap_or(8099);
+    let dir = flag(&args, "--dir").map(std::path::PathBuf::from).unwrap_or_else(members::default_dir);
+    let mut addr = format!("127.0.0.1:{port}");
+    if let Some(ip) = flag(&args, "--cable") {
+        if ip.parse::<std::net::Ipv4Addr>().is_err() {
+            eprintln!("--cable needs this computer's cable address, like 10.77.0.1");
+            std::process::exit(2);
+        }
+        addr.push_str(&format!(",{ip}:{port}"));
+    }
+    let key = match members::load_or_make(&dir) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Cannot make the members' key: {e}");
+            std::process::exit(1);
+        }
+    };
+    let net = dir.join("agents-net");
+    let (files, received) = (net.join("files"), net.join("received"));
+    let _ = std::fs::create_dir_all(&files);
+    let _ = std::fs::create_dir_all(&received);
+    let _ = std::fs::write(dir.join("agents-net.addr"), &addr);
+    room::set_team(true);
+    room::set_op_nick("ZERO");
+    page::set_receive_dir(Some(received.clone()));
+    eprintln!("agents' net on {addr}; key {}; log {}", key.display(), received.join("messages.txt").display());
+    if args.iter().any(|a| a == "--no-window") {
+        let files = files.to_string_lossy().into_owned();
+        serve::run(vec![args[0].clone(), files, "--net".into(), "--address".into(), addr]);
+        return;
+    }
+    tui::set_agents(tui::Agents { addr, files, received });
+    tui::run_window();
 }

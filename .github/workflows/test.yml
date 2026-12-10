@@ -1,0 +1,28 @@
+# The tests, on Linux and Windows, for every pull request and every push to main.
+# Why: until 2026-12 the tests ran only on the owner's laptops, so a change could reach main without them
+# (the agents' net, I-54/I-55, is the first change merged through a pull request on green checks).
+name: test
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: src/hub
+    steps:
+      - uses: actions/checkout@v4
+      - name: Window libraries (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxkbcommon-dev libgl1-mesa-dev libx11-dev libwayland-dev
+      - name: cargo test
+        # One thread: the server tests share one loopback identity (serve.rs, serialised()).
+        run: cargo test --locked -- --test-threads=1

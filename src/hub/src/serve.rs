@@ -896,8 +896,11 @@ pub fn start(root: &Path, addr: &str, helpers: usize) -> std::io::Result<()> {
 fn bind_all(addr: &str) -> std::io::Result<Vec<TcpListener>> {
     let mut listeners = Vec::new();
     let mut first_err = None;
-    let mut wanted: Vec<String> = vec![addr.to_string()];
-    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or("0.0.0.0");
+    // "127.0.0.1:8099,10.77.0.1:8099": loopback and the cable, nothing else
+    // (`hub agents --cable`). The wifi never sees a port bound this way.
+    let mut wanted: Vec<String> = addr.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
+    let first = wanted.first().cloned().unwrap_or_default();
+    let host = first.rsplit_once(':').map(|(h, _)| h).unwrap_or("0.0.0.0");
     // Port 80 ONLY for a real, network-wide serve.
     //
     // This used to take port 80 on whatever host was asked for, so a test
@@ -908,7 +911,7 @@ fn bind_all(addr: &str) -> std::io::Result<Vec<TcpListener>> {
     // definition local and has no business owning the captive port.
     let is_wildcard = host == "0.0.0.0" || host == "*" || host.is_empty();
     let port80 = format!("{host}:80");
-    if is_wildcard && port80 != addr {
+    if is_wildcard && wanted.len() == 1 && port80 != first {
         wanted.push(port80);
     }
     for a in wanted {
@@ -1173,7 +1176,8 @@ hub serve  -  hand out the files in a folder to every device in the room
 
     // Received work to the one named place, as the screen does (page.rs).
     // Not on a cable: there is no class there to hand anything in.
-    if crate::page::sender().is_empty() {
+    // `hub agents` names its own place first; that one is kept.
+    if crate::page::sender().is_empty() && !crate::page::receive_dir_is_set() {
         let dir = crate::page::default_receive_dir();
         let _ = fs::create_dir_all(&dir);
         crate::page::set_receive_dir(Some(dir));
@@ -2070,9 +2074,43 @@ fn serve_net(
     root: &Path,
     keep: bool,
 ) -> std::io::Result<bool> {
-    let operator = is_operator(peer_ip);
+    // AN AGENT MEMBER (members.rs): a program that names itself and signs the
+    // request, so several on one laptop are told apart. Checked before
+    // anything else; a bad signature is refused, never taken as the operator.
+    let mut member: Option<String> = None;
+    let mut pre_body: Option<String> = None;
+    if crate::members::enabled() && crate::members::claimed(head).is_some() {
+        if path == "/net/file" {
+            return respond(out, 403, "text/plain", b"members send words, not files").map(|_| false);
+        }
+        let raw = if method == "POST" {
+            let len: usize = head
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                .and_then(|l| l.split_once(':'))
+                .and_then(|(_, v)| v.trim().parse().ok())
+                .unwrap_or(0);
+            let mut b = vec![0u8; len.min(16 * 1024)];
+            reader.read_exact(&mut b)?;
+            b
+        } else {
+            Vec::new()
+        };
+        let target = if query.is_empty() { path.to_string() } else { format!("{path}?{query}") };
+        match crate::members::verify(head, method, &target, &raw) {
+            Ok(name) => member = Some(name),
+            Err(why) => return respond(out, 401, "text/plain", why.as_bytes()).map(|_| false),
+        }
+        pre_body = Some(String::from_utf8_lossy(&raw).into_owned());
+    }
+    let operator = match &member {
+        Some(name) => name.eq_ignore_ascii_case(&crate::room::op_nick()),
+        None => is_operator(peer_ip),
+    };
     let (key, nick) = if operator {
         ("op".to_string(), crate::room::op_nick())
+    } else if let Some(name) = &member {
+        (format!("m:{name}"), name.clone())
     } else {
         match claimed_name(peer_ip) {
             Some(n) => (device_key(peer_ip), n),
@@ -2083,7 +2121,13 @@ fn serve_net(
     if !operator {
         crate::room::here(&key, &nick, peer_ip);
     }
-    let who = if operator { format!("@{nick}") } else { full_label(peer_ip) };
+    let who = if operator {
+        format!("@{nick}")
+    } else if member.is_some() {
+        format!("{nick} (agent)")
+    } else {
+        full_label(peer_ip)
+    };
     let num = |name: &str| -> u64 {
         query
             .split('&')
@@ -2184,7 +2228,9 @@ fn serve_net(
         return respond(out, 404, "text/plain", b"not found").map(|_| keep);
     }
 
-    let body = if method == "POST" {
+    let body = if let Some(b) = pre_body {
+        b
+    } else if method == "POST" {
         let len: usize = head
             .lines()
             .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
@@ -2198,6 +2244,60 @@ fn serve_net(
         String::new()
     };
 
+    // "ANYTHING AFTER N?" for an agent: plain text, short lines, at most the
+    // member's line limit (room::lines_text). wait=S holds the answer up to S
+    // seconds (at most WAIT_FOR) on its own thread, exactly as /net/wait does,
+    // so a member that has nothing to do costs one quiet request.
+    if method == "GET" && path == "/net/lines" {
+        let (lim_lines, lim_chars) = crate::members::limits_for(&nick);
+        let asked = num("max") as usize;
+        let max = if asked == 0 { lim_lines } else { asked.min(lim_lines) };
+        let (after, pafter) = (num("after"), num("pafter"));
+        let viewer = crate::room::Viewer { key: key.clone(), nick: nick.clone(), operator };
+        let first = crate::room::lines_text(&viewer, after, pafter, max, lim_chars);
+        let wait = Duration::from_secs(num("wait")).min(crate::room::WAIT_FOR);
+        if first.lines().count() > 1 || wait.is_zero() {
+            return respond(out, 200, "text/plain; charset=utf-8", first.as_bytes()).map(|_| keep);
+        }
+        if NET_WAITERS.fetch_add(1, Ordering::Relaxed) < MAX_NET_WAITERS {
+            if let Ok(s) = sock.try_clone() {
+                let since = crate::room::version();
+                let spawned = thread::Builder::new().name("net-lines".into()).stack_size(256 * 1024).spawn(move || {
+                    let until = std::time::Instant::now() + wait;
+                    let mut v = since;
+                    let mut body = first;
+                    // A pulse that brings nothing for this member (another
+                    // member's private line) does not end the wait.
+                    while body.lines().count() <= 1 {
+                        let left = until.saturating_duration_since(std::time::Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        v = crate::room::wait(v, left);
+                        body = crate::room::lines_text(&viewer, after, pafter, max, lim_chars);
+                    }
+                    let _ = s.set_write_timeout(Some(IO_TIMEOUT));
+                    let mut w = BufWriter::new(s);
+                    let _ = write!(
+                        w,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\n\
+                         Connection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = w.write_all(body.as_bytes());
+                    let _ = w.flush();
+                    NET_WAITERS.fetch_sub(1, Ordering::Relaxed);
+                });
+                if spawned.is_ok() {
+                    return Ok(false);
+                }
+            }
+        }
+        NET_WAITERS.fetch_sub(1, Ordering::Relaxed);
+        let viewer = crate::room::Viewer { key, nick, operator };
+        let body = crate::room::lines_text(&viewer, after, pafter, max, lim_chars);
+        return respond(out, 200, "text/plain; charset=utf-8", body.as_bytes()).map(|_| keep);
+    }
     if method == "GET" && path == "/net/wait" {
         let (since, line) = (num("since"), num("line"));
         let viewer = crate::room::Viewer { key: key.clone(), nick: nick.clone(), operator };
@@ -2247,7 +2347,24 @@ fn serve_net(
                 }
                 w
             } else if let Some(k) = to.strip_prefix('@') {
-                if operator {
+                // A member may be named bare ("@alpha") as well as by key.
+                let member_key = format!("m:{k}");
+                let k = if !k.starts_with("m:") && crate::room::nick_of(&member_key).is_some() { member_key.as_str() } else { k };
+                if member.is_some() && !operator {
+                    // A member writes to ZERO, by its own key or the
+                    // operator's name: its own private chat, as a phone's page
+                    // does, filed under its member key (take_talk would file
+                    // it under the address, which every member shares).
+                    if k == key || k.eq_ignore_ascii_case(&crate::room::op_nick()) {
+                        let (w, m) = crate::chat::from_child(&key, &nick, &words, crate::chat::Kind::Text, false, &token);
+                        if let Some(m) = m {
+                            note_line(root, "messages.txt", &format!("{who} -> {}: {}", crate::room::op_nick(), m.text));
+                        }
+                        w
+                    } else {
+                        "no"
+                    }
+                } else if operator {
                     match crate::chat::from_adult(k, &words, crate::chat::Kind::Text, false) {
                         Some(m) => {
                             note_line(root, "messages.txt", &format!("teacher -> {}: {}", m.label, m.text));
@@ -2269,7 +2386,7 @@ fn serve_net(
                 "no"
             }
         }
-        "/net/help" if !operator => {
+        "/net/help" if !operator && member.is_none() => {
             let form = format!("kind=need&p=0&token={}", crate::page::urlencode(&f("token")));
             crate::page::take_talk(peer_ip, &form, root)
         }
@@ -2553,6 +2670,83 @@ mod block_tests {
         let mut out = Vec::new();
         let _ = s.read_to_end(&mut out);
         String::from_utf8_lossy(&out).to_string()
+    }
+
+    fn member_req(port: u16, method: &str, target: &str, body: &str, member: &str, key: &[u8], nonce: &str) -> String {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let sig = crate::members::sign(key, member, now, nonce, method, target, body.as_bytes());
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        write!(
+            s,
+            "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Hub-Member: {member}\r\nX-Hub-Time: {now}\r\nX-Hub-Nonce: {nonce}\r\nX-Hub-Sig: {sig}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    /// I-54/I-55: AI sessions on ONE laptop join the net as signed members.
+    /// Two members and ZERO all arrive from 127.0.0.1 and are still told
+    /// apart; a member reads "anything after N" as short lines within its
+    /// limit; ZERO's private line reaches one member only; a forged
+    /// signature is refused and is never taken for the operator.
+    #[test]
+    fn agent_members_on_one_laptop_are_told_apart_and_read_short_lines() {
+        let _g = serialised();
+        let _r = crate::room::tests::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _m = crate::members::tests::TURN.lock().unwrap_or_else(|e| e.into_inner());
+        crate::room::clear();
+        crate::chat::clear();
+        crate::room::set_team(true);
+        crate::room::set_op_nick("ZERO");
+        let key = b"agents-net-test-key-32-bytes-ok!".to_vec();
+        crate::members::set_key(Some(key.clone()));
+        crate::members::set_limits("bravo 2 12
+");
+        let root = tmproot("agents");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        crate::page::set_receive_dir(None);
+        let port = serve_loopback(root.clone());
+
+        assert!(member_req(port, "POST", "/net/say", "to=%23main&text=alpha+up&token=a1", "alpha", &key, "a1").ends_with("ok"));
+        assert!(member_req(port, "POST", "/net/say", "to=%23main&text=bravo+up+and+a+long+tail&token=b1", "bravo", &key, "b1").ends_with("ok"));
+        assert!(member_req(port, "POST", "/net/say", "to=%40alpha&text=take+PR+1029&token=z1", "ZERO", &key, "z1").ends_with("sent"));
+
+        let a = member_req(port, "GET", "/net/lines?after=0", "", "alpha", &key, "a2");
+        assert!(a.contains("alpha: alpha up") && a.contains("bravo: bravo up"), "both members, by their own names: {a}");
+        assert!(a.contains("ZERO>alpha: take PR 1029"), "alpha gets ZERO's private line: {a}");
+        let b = member_req(port, "GET", "/net/lines?after=0", "", "bravo", &key, "b2");
+        assert!(!b.contains("take PR 1029"), "bravo never sees alpha's private line: {b}");
+        // bravo's limit: 2 lines of at most 12 characters, and the rest waits.
+        let body = b.split("\r\n\r\n").nth(1).unwrap_or("");
+        assert_eq!(body.lines().count(), 3, "cursor + 2 lines: {body}");
+        assert!(body.lines().next().unwrap().contains("more="), "{body}");
+        assert!(body.lines().skip(1).all(|l| l.split(": ").last().unwrap().chars().count() <= 12), "{body}");
+        // A comms check: alpha answers; the cursor shows who still owes one.
+        let z = member_req(port, "POST", "/net/check", "", "ZERO", &key, "z2");
+        assert!(z.ends_with("ok"), "{z}");
+        let before = member_req(port, "GET", "/net/lines?after=999999", "", "alpha", &key, "a3");
+        assert!(before.contains("check=1!"), "alpha owes an answer: {before}");
+        member_req(port, "POST", "/net/answer", "", "alpha", &key, "a4");
+        let after = member_req(port, "GET", "/net/lines?after=999999", "", "alpha", &key, "a5");
+        assert!(after.contains("check=1 ") || after.contains("check=1
+"), "{after}");
+
+        // Forged: a member named ZERO signed with the wrong key.
+        let forged = member_req(port, "POST", "/net/topic", "text=owned", "ZERO", b"not-the-key-not-the-key-not-the!", "f1");
+        assert!(forged.contains("401") && forged.contains("signature"), "{forged}");
+        // A replay of a good request.
+        let again = member_req(port, "GET", "/net/lines?after=0", "", "alpha", &key, "a2");
+        assert!(again.contains("replay"), "{again}");
+        let log = fs::read_to_string(crate::page::handed_in_dir(&root).join("messages.txt")).unwrap_or_default();
+        assert!(log.contains("alpha (agent): alpha up") && log.contains("bravo (agent)"), "{log}");
+        crate::members::set_key(None);
+        crate::members::set_limits("");
+        crate::room::set_team(false);
     }
 
     /// A report sent from the page on a net: one multipart POST lands the file

@@ -600,6 +600,98 @@ pub fn snapshot() -> Snapshot {
     })
 }
 
+// ---------------------------------------------------------------- the answer an agent gets
+
+/// Cut to `cap` characters, on one line: an agent's context holds a summary,
+/// never a page.
+fn short(text: &str, cap: usize) -> String {
+    let one: String = text.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect();
+    if one.chars().count() <= cap {
+        return one;
+    }
+    let mut s: String = one.chars().take(cap.saturating_sub(1)).collect();
+    s.push('\u{2026}');
+    s
+}
+
+/// "Anything after N?" for an agent member, as plain text, a few bytes a line
+/// (members.rs says why). The first line is the cursor the next read starts
+/// from; then #main lines, then private lines (marked p), oldest first, at
+/// most `max` of all of them and each at most `cap` characters. Nothing new:
+/// the cursor line alone.
+///
+///   @ main=42 priv=7 on=3 check=-
+///   41 14:02 ZERO: comms check
+///   42 14:03 alpha: SITREP done 3 left 1
+///   p7 14:03 ZERO>alpha: take PR 1029
+pub fn lines_text(v: &Viewer, after: u64, pafter: u64, max: usize, cap: usize) -> String {
+    let (main, on, check) = with(|r| {
+        let main: Vec<(u64, String)> = r
+            .lines
+            .iter()
+            .filter(|l| l.id > after)
+            .map(|l| {
+                let who = if l.nick.is_empty() { "*".to_string() } else { l.nick.clone() };
+                let mark = match l.kind {
+                    LineKind::Call => " [CHECK]",
+                    LineKind::Answer => " [READ YOU]",
+                    _ => "",
+                };
+                (l.id, format!("{} {} {who}:{mark} {}", l.id, l.at, short(&l.text, cap)))
+            })
+            .collect();
+        let on = r.people.iter().filter(|p| p.last_seen.elapsed() <= ONLINE_FOR).count();
+        let check = r.check.as_ref().map(|c| {
+            let answered = c.answered.iter().any(|(k, _)| *k == v.key);
+            format!("{}{}", c.id, if answered || v.operator { "" } else { "!" })
+        });
+        (main, on, check.unwrap_or_else(|| "-".into()))
+    });
+    let mut private: Vec<(u64, String)> = Vec::new();
+    let mut add = |key: &str, label: &str| {
+        for m in crate::chat::thread(key, false).into_iter().filter(|m| m.id > pafter) {
+            let op = op_nick();
+            let (from, to) = if m.from_child { (label.to_string(), op) } else { (op, label.to_string()) };
+            private.push((m.id, format!("p{} {} {from}>{to}: {}", m.id, m.at, short(&crate::chat::describe(&m), cap))));
+        }
+    };
+    if v.operator {
+        for c in crate::chat::conversations(false) {
+            let label = if c.label.is_empty() { nick_of(&c.key).unwrap_or_else(|| c.key.clone()) } else { c.label.clone() };
+            add(&c.key, &label);
+        }
+    } else {
+        add(&v.key, &v.nick);
+    }
+    private.sort_by_key(|(id, _)| *id);
+    // Oldest first, and the cursor only moves past what was handed over, so a
+    // member with a small limit reads the rest next time instead of losing it.
+    let max = max.max(1);
+    let take_main = main.len().min(max);
+    let take_priv = private.len().min(max - take_main);
+    // A cursor past the newest line means the hub was started again (ids
+    // begin at 1 each time): say so and hand back the newest id, or the
+    // member would wait forever for line 500 of a room that has 3.
+    let newest = with(|r| r.lines.last().map(|l| l.id).unwrap_or(0));
+    let reset = after > newest;
+    let last_main = if take_main > 0 { main[take_main - 1].0 } else if reset { newest } else { after };
+    let last_priv = if take_priv > 0 { private[take_priv - 1].0 } else { pafter };
+    let mut out = format!("@ main={last_main} priv={last_priv} on={on} check={check}");
+    if reset {
+        out.push_str(" reset=1");
+    }
+    let more = main.len() - take_main + private.len() - take_priv;
+    if more > 0 {
+        out.push_str(&format!(" more={more}"));
+    }
+    out.push('\n');
+    for (_, l) in main.iter().take(take_main).chain(private.iter().take(take_priv)) {
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
 // ---------------------------------------------------------------- the answer a page gets
 
 pub fn json_str(s: &str) -> String {
