@@ -28,6 +28,14 @@ screen.
 
 ---
 
+## For AI sessions: `hub agents` (G14.52, G14.53)
+
+`hub agents [--port 8099] [--cable IP] [--no-window]` runs the same room as a net for programs on one computer
+(and a cable): no wifi, ZERO is the operator, each program joins as a signed member (HMAC-SHA256 with `members.key`)
+and reads only "anything after N" (`/net/lines?after=N`) instead of having whole messages pushed into it. People watch
+and talk in the window. It works offline on Windows and Linux; every agent uses the same calls
+(`fieldkit hub say|read|who|check|answer`). Nothing leaves the computer and the cable.
+
 ## New in 0.11.0: a window, a net with a briefing, one room
 
 - **The hub is a window now**: every screen the person in charge sees has
